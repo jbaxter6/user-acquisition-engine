@@ -20,6 +20,15 @@ const MAX_QUERIES = Number(process.env.STRAT2_MAX_QUERIES || 300);
 const MAX_QUERY_LEN = Number(process.env.STRAT2_MAX_QUERY_LEN || 6);
 const RERUN = process.env.STRAT2_RERUN === '1';
 const TRIGRAMS = process.env.STRAT2_TRIGRAMS === '1';
+// Variations of one keyword in a row that find no new users before giving up on it.
+const GIVE_UP_AFTER = Number(process.env.STRAT2_GIVE_UP_AFTER || 10);
+// Variations (beat -> beata, beatb, ...) are off by default: the search is
+// fuzzy, so they mostly return the same people. More keywords work better.
+const SPLIT = process.env.STRAT2_SPLIT === '1';
+// Runs a profile may fail to load on before it's skipped for good.
+const MAX_PROFILE_ATTEMPTS = 3;
+// Searches failing in a row before the run stops (site down or blocking).
+const MAX_SEARCH_FAILURES = 5;
 
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
@@ -60,25 +69,44 @@ function loadKeywords() {
 
 const children = (q) => (q.length >= MAX_QUERY_LEN ? [] : CHILD_CHARS.map((c) => q + c));
 
+// The results dropdown (the search button's aria-controls target). With an
+// empty box it shows a default "top hosts" list, not search results.
+const RESULTS = '#navbar-search-results';
+const resultsText = (page) =>
+  page.evaluate((sel) => document.querySelector(sel)?.innerText ?? '', RESULTS);
+
 async function runQuery(page, query) {
   const input = page.locator('input[placeholder="Search users..."]');
-  if (!(await input.isVisible())) {
-    await page.locator('button[aria-label="Search users"]').first().click();
+  // The box is always on screen but stays collapsed (and its dropdown is
+  // never rendered) until the button is clicked; aria-expanded says which.
+  const button = page.locator('button[aria-label="Search users"]').first();
+  if ((await button.getAttribute('aria-expanded')) !== 'true') {
+    await button.click();
+    await sleep(500);
   }
-  const items = page.locator('div.max-h-64.overflow-y-auto button span.truncate');
+  const items = page.locator(`${RESULTS} button span.truncate`);
   await input.fill('');
-  await sleep(300);
+  await sleep(500);
+  const before = await resultsText(page);
   await input.pressSequentially(query, { delay: 60 });
 
-  // Wait for the suggestions to settle (same count on two checks in a row).
-  let last = -1;
+  // Results take ~1.5s to arrive. Until then the dropdown still shows what
+  // it showed before typing (the "top hosts" list), so first wait for it to
+  // change, then for it to settle (same text on two checks in a row).
+  let last = before;
+  let changed = false;
   let stable = 0;
-  for (let i = 0; i < 20 && stable < 2; i++) {
+  for (let i = 0; i < 24 && stable < 2; i++) {
     await sleep(500);
-    const n = await items.count();
-    stable = n === last ? stable + 1 : 0;
-    last = n;
+    const text = await resultsText(page);
+    if (!changed) {
+      changed = text !== before;
+      continue;
+    }
+    stable = text === last ? stable + 1 : 0;
+    last = text;
   }
+  if (!changed) return []; // nothing came back for this query
   return (await items.allInnerTexts()).map((t) => t.trim()).filter(Boolean);
 }
 
@@ -87,10 +115,20 @@ async function readProfile(page, origin, username) {
   // Load the profile by URL (same page the click goes to). Clicking inside
   // the app would carry other creators' links over from the previous page.
   // networkidle never settles here: the page keeps connections open.
-  // The shell paints a heading before any links exist. Wait for anchors, and
-  // don't hang when a profile genuinely has none.
-  await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForFunction(() => document.querySelectorAll('a[href]').length > 0, { timeout: 8000 }).catch(() => {});
+  // The shell paints the heading and a home link at once, then shows
+  // "Loading <name>'s profile" for ~6-10s before the social links render.
+  // Wait until a social link shows up or that loading text is gone (a
+  // profile with no socials), and don't hang if neither happens.
+  await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page
+    .waitForFunction(
+      () =>
+        [...document.querySelectorAll('a[href]')].some((a) => /instagram\.com|tiktok\.com|youtube\.com|twitch\.tv/i.test(a.href)) ||
+        !/Loading .*profile/i.test(document.body?.innerText || 'Loading profile'),
+      { timeout: 25000, polling: 500 },
+    )
+    .catch(() => {});
+  await sleep(500); // let the rest of the links finish rendering
 
   const data = await page.evaluate(() => {
     const socials = { instagram: '', tiktok: '', youtube: '', twitch: '' };
@@ -134,61 +172,140 @@ export async function runStrategy({ onPartial } = {}) {
   // since the last saveState.
   onPartial?.(() => takePending(state));
 
-  // Build the query queue: fresh keywords, plus unfinished splits of any
-  // saturated queries from earlier runs.
-  const queue = [];
+  // Two queues: fresh keywords always run before any variation (split) of a
+  // keyword, so new keywords are never stuck behind thousands of splits.
+  // Each variation belongs to its root keyword (beat7a -> "beat"). After
+  // GIVE_UP_AFTER variations of a root in a row find no new users, that root
+  // is marked exhausted (remembered across runs) and its variations dropped.
+  const keywords = loadKeywords();
+  const seedSet = new Set(keywords);
+  const rootOf = (q) => {
+    for (let len = q.length; len >= MIN_QUERY_LEN; len--) if (seedSet.has(q.slice(0, len))) return q.slice(0, len);
+    return q.slice(0, MIN_QUERY_LEN);
+  };
+  state.exhaustedRoots ??= {};
+  state.rootStreaks ??= {};
+
+  const seedQueue = [];
+  let splitQueue = [];
   const queued = new Set();
-  const enqueue = (q) => {
+  const enqueue = (q, list) => {
     if (queued.has(q) || (!RERUN && q in state.queries)) return;
     queued.add(q);
-    queue.push(q);
+    list.push(q);
   };
-  loadKeywords().forEach(enqueue);
+  const enqueueSplits = (q) => {
+    if (!SPLIT || state.exhaustedRoots[rootOf(q)]) return;
+    children(q).forEach((c) => enqueue(c, splitQueue));
+  };
+  keywords.forEach((q) => enqueue(q, seedQueue));
   for (const [q, n] of Object.entries(state.queries)) {
-    if (n >= RESULT_CAP) children(q).forEach(enqueue);
+    if (n >= RESULT_CAP) enqueueSplits(q);
   }
-  console.log(`${queue.length} queries queued (up to ${MAX_QUERIES} this run, ${MAX_PROFILES} new profiles).`);
+  const queueLength = () => seedQueue.length + splitQueue.length;
+  console.log(
+    `${seedQueue.length} keywords + ${splitQueue.length} variations queued (up to ${MAX_QUERIES} this run, ${MAX_PROFILES} new profiles).`,
+  );
 
   const browser = await chromium.launch({ headless: true });
   try {
     const searchPage = await browser.newPage({ userAgent: USER_AGENT });
     // networkidle never settles here: the page keeps connections open.
     await searchPage.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    const searchButton = searchPage.locator('button[aria-label="Search users"]').first();
-    await searchButton.waitFor({ state: 'visible', timeout: 30000 });
-    await searchButton.click();
+    // runQuery opens the search box itself when it's collapsed.
+    await searchPage.locator('button[aria-label="Search users"]').first().waitFor({ state: 'visible', timeout: 30000 });
     const profilePage = await browser.newPage({ userAgent: USER_AGENT });
 
     let profilesRead = 0;
     let queriesRun = 0;
-    while (queue.length && queriesRun < MAX_QUERIES && profilesRead < MAX_PROFILES) {
-      const query = queue.shift();
-      const usernames = await runQuery(searchPage, query);
+    let searchFailures = 0;
+
+    // Read one profile. A profile that won't load (timeout, network) is kept
+    // in state.failed and retried at the start of later runs, up to
+    // MAX_PROFILE_ATTEMPTS times; it never stops the run.
+    state.failed ??= {};
+    const readOne = async (username) => {
+      await jitter(600, 1200);
+      try {
+        const record = await readProfile(profilePage, origin, username);
+        const hasSocial = record && (record.instagram || record.tiktok || record.youtube || record.twitch);
+        // Remember every profile we looked at, but only export ones with a social.
+        state.users[username] = { record: hasSocial ? { ...record, sourcePage: targetUrl } : null, exported: !hasSocial };
+        delete state.failed[username];
+        profilesRead++;
+      } catch (error) {
+        const attempts = (state.failed[username] || 0) + 1;
+        const reason = (error instanceof Error ? error.message : String(error)).split('\n')[0];
+        if (attempts >= MAX_PROFILE_ATTEMPTS) {
+          delete state.failed[username];
+          state.users[username] = { record: null, exported: true, gaveUp: true };
+          console.log(`  ${username}: failed to load ${attempts} times (${reason}), skipping for good`);
+        } else {
+          state.failed[username] = attempts;
+          console.log(`  ${username}: failed to load (${reason}), skipping for now, will retry next run`);
+        }
+      }
+    };
+
+    // Profiles that failed on earlier runs go first.
+    const retries = Object.keys(state.failed).filter((u) => !(u in state.users));
+    if (retries.length) console.log(`Retrying ${retries.length} profiles that failed to load last time.`);
+    for (const username of retries) {
+      if (profilesRead >= MAX_PROFILES) break;
+      await readOne(username);
+      saveState(state);
+    }
+
+    while (queueLength() && queriesRun < MAX_QUERIES && profilesRead < MAX_PROFILES) {
+      const isVariation = !seedQueue.length;
+      const query = isVariation ? splitQueue.shift() : seedQueue.shift();
+      const root = rootOf(query);
+      if (isVariation && state.exhaustedRoots[root]) continue;
+      let usernames;
+      try {
+        usernames = await runQuery(searchPage, query);
+        searchFailures = 0;
+      } catch (error) {
+        // Not marked done, so the next run tries this search again. Several
+        // failures in a row means the site is down or blocking: stop politely.
+        const reason = (error instanceof Error ? error.message : String(error)).split('\n')[0];
+        console.log(`"${query}": search failed (${reason}), skipping for now`);
+        if (++searchFailures >= MAX_SEARCH_FAILURES) {
+          console.log(`${searchFailures} searches failed in a row, stopping this run. Try again later.`);
+          break;
+        }
+        await searchPage.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await jitter(3000, 6000);
+        continue;
+      }
       queriesRun++;
       state.queries[query] = usernames.length;
 
-      const fresh = usernames.filter((u) => !(u in state.users));
+      const fresh = usernames.filter((u) => !(u in state.users) && !(u in state.failed));
       console.log(`"${query}": ${usernames.length} users, ${fresh.length} new`);
-      // Full list means there are more behind it: split the query.
-      if (usernames.length >= RESULT_CAP) children(query).forEach(enqueue);
+      // Full list means there may be more behind it: split the query (if STRAT2_SPLIT=1).
+      if (usernames.length >= RESULT_CAP) enqueueSplits(query);
+
+      if (isVariation) {
+        state.rootStreaks[root] = fresh.length ? 0 : (state.rootStreaks[root] || 0) + 1;
+        if (state.rootStreaks[root] >= GIVE_UP_AFTER) {
+          state.exhaustedRoots[root] = new Date().toISOString();
+          const before = splitQueue.length;
+          splitQueue = splitQueue.filter((q) => rootOf(q) !== root);
+          console.log(
+            `  "${root}": ${GIVE_UP_AFTER} variations in a row found no one new, moving on (${before - splitQueue.length} variations dropped).`,
+          );
+        }
+      }
 
       for (const username of fresh) {
         if (profilesRead >= MAX_PROFILES) break;
-        await jitter(600, 1200);
-        try {
-          const record = await readProfile(profilePage, origin, username);
-          const hasSocial = record && (record.instagram || record.tiktok || record.youtube || record.twitch);
-          // Remember every profile we looked at, but only export ones with a social.
-          state.users[username] = { record: hasSocial ? { ...record, sourcePage: targetUrl } : null, exported: !hasSocial };
-          profilesRead++;
-        } catch (error) {
-          console.log(`  ${username}: failed to load (${error instanceof Error ? error.message : error}), will retry next run`);
-        }
+        await readOne(username);
       }
       saveState(state);
       await jitter(800, 1500);
     }
-    console.log(`Done: ${queriesRun} queries, ${profilesRead} profiles read, ${queue.length} queries left for next run.`);
+    console.log(`Done: ${queriesRun} queries, ${profilesRead} profiles read, ${queueLength()} queries left for next run.`);
   } finally {
     await browser.close();
     saveState(state);
